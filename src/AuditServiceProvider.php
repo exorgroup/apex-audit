@@ -56,6 +56,10 @@ class AuditServiceProvider extends ServiceProvider
      */
     protected function registerMigrations(): void
     {
+        if (!config('apex.audit.audit.load_migrations', true)) {
+            return; // the host publishes them (e.g. into its tenant migrations)
+        }
+
         $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
     }
 

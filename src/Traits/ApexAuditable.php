@@ -147,17 +147,22 @@ trait ApexAuditable
      */
     public function canRollback(): bool
     {
-        $config = config('apex.audit.history.rollback_permissions', []);
-
-        if (isset($config['gate']) && Auth::check()) {
-            return Auth::user()->can($config['gate'], $this);
+        if (!config('apex.audit.history.allow_rollback', true) || !Auth::check()) {
+            return false;
         }
 
-        if (isset($config['roles']) && Auth::check()) {
-            return Auth::user()->hasAnyRole($config['roles']);
+        $permissions = config('apex.audit.history.rollback_permissions', []);
+
+        if (!empty($permissions['gate'])) {
+            return \Illuminate\Support\Facades\Gate::has($permissions['gate'])
+                && Auth::user()->can($permissions['gate'], $this);
         }
 
-        return config('apex.audit.history.allow_rollback', true);
+        if (!empty($permissions['roles'])) {
+            return method_exists(Auth::user(), 'hasAnyRole') && Auth::user()->hasAnyRole($permissions['roles']);
+        }
+
+        return true;
     }
 
     /**

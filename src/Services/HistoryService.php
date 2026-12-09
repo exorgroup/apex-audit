@@ -342,37 +342,6 @@ class HistoryService
     }
 
     /**
-     * Get widget configuration for APEX framework.
-     */
-    public function getWidgetConfig(
-        ?string $modelType = null,
-        ?string $modelId = null,
-        array $options = []
-    ): array {
-        $config = ApexHistory::getWidgetSchema($modelType ?: '', $modelId);
-
-        if (!empty($options['title'])) {
-            $config['title'] = $options['title'];
-        }
-
-        if (!empty($options['columns'])) {
-            $config['columns'] = $options['columns'];
-        }
-
-        if (!empty($options['actions'])) {
-            $config['actions'] = array_merge($config['actions'], $options['actions']);
-        }
-
-        if (!empty($options['filters'])) {
-            $config['filters'] = array_merge($config['filters'], $options['filters']);
-        }
-
-        $config['summary'] = $this->getHistorySummary($modelType, $modelId);
-
-        return $config;
-    }
-
-    /**
      * Clean up old history records.
      */
     public function cleanup(): int

@@ -111,51 +111,7 @@ class ApexAudit extends Model
      */
     protected function getAuditConnection(): ?string
     {
-        // Check if multi-tenancy is enabled
-        if (!config('apex.audit.tenancy.enabled', true)) {
-            return config('apex.audit.audit.connection') ?? config('database.default');
-        }
-
-        // If we're in a tenant context
-        if (function_exists('tenant') && tenant()) {
-            $tenant = tenant();
-
-            // First check if tenant has a specific database connection method
-            if (method_exists($tenant, 'getTenantConnectionName')) {
-                return $tenant->getTenantConnectionName();
-            }
-
-            // Check if tenant has database name property
-            if (property_exists($tenant, 'tenancy_db_name') || isset($tenant->tenancy_db_name)) {
-                // Get the current default connection which should be configured by tenancy
-                $currentDefault = config('database.default');
-
-                // If we're already using a tenant connection, use it
-                if ($currentDefault !== 'mysql' && $currentDefault !== 'central') {
-                    return $currentDefault;
-                }
-
-                // Otherwise default to 'tenant' connection
-                return 'tenant';
-            }
-
-            // Fallback to current default connection (which should be tenant in tenant context)
-            return config('database.default');
-        }
-
-        // Not in tenant context - use configured connection or central
-        $fallbackBehavior = config('apex.audit.tenancy.fallback_behavior', 'central');
-
-        switch ($fallbackBehavior) {
-            case 'central':
-                return config('apex.audit.tenancy.central_connection', 'mysql');
-            case 'skip':
-                return null;
-            case 'error':
-                throw new \RuntimeException('APEX Audit: Not in tenant context and fallback is set to error');
-            default:
-                return config('apex.audit.audit.connection') ?? config('database.default');
-        }
+        return \Apex\Audit\Support\AuditConnection::forReading();
     }
 
     /**
@@ -178,7 +134,7 @@ class ApexAudit extends Model
      */
     public function user()
     {
-        return $this->belongsTo(User::class, 'user_id');
+        return $this->belongsTo(config('auth.providers.users.model', User::class), 'user_id');
     }
 
     /**
@@ -301,23 +257,12 @@ class ApexAudit extends Model
      */
     public function verifySignature(): bool
     {
-        $signatureService = app(\Apex\Audit\Services\AuditSignatureService::class);
+        // The raw stored values, exactly as they were signed (JSON as text, created_at as written).
+        $data = $this->getAttributes();
+        $signature = (string) ($data['signature'] ?? '');
+        unset($data['signature'], $data['id']);
 
-        $data = [
-            'audit_uuid' => $this->audit_uuid,
-            'event_type' => $this->event_type,
-            'action_type' => $this->action_type,
-            'model_type' => $this->model_type,
-            'model_id' => $this->model_id,
-            'user_id' => $this->user_id,
-            'old_values' => $this->old_values,
-            'new_values' => $this->new_values,
-            'created_at' => $this->created_at->toISOString(),
-        ];
-
-        $expectedSignature = $signatureService->generateSignature($data);
-
-        return hash_equals($expectedSignature, $this->signature);
+        return app(\Apex\Audit\Services\AuditSignatureService::class)->verifySignature($data, $signature);
     }
 
     /**

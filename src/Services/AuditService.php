@@ -10,6 +10,7 @@ Description: Core service for logging audit events and managing audit trail crea
 namespace Apex\Audit\Services;
 
 use Apex\Audit\Models\ApexHistory;
+use Apex\Audit\Support\AuditConnection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -33,14 +34,16 @@ class AuditService
      */
     public function logModelAction(array $data): void
     {
-        if (!config('apex.audit.audit.enabled')) {
+        if (!config('apex.audit.audit.enabled') || AuditConnection::resolve() === false) {
             return;
         }
 
         try {
             $auditData = $this->prepareAuditData($data);
 
-            DB::transaction(function () use ($auditData, $data) {
+            // The audit row and its history entry are written together, on the audit connection.
+            $connection = $this->getAuditConnection();
+            ($connection ? DB::connection($connection) : DB::connection())->transaction(function () use ($auditData, $data) {
                 // Create audit record
                 $auditId = $this->createAuditRecord($auditData);
 
@@ -50,6 +53,7 @@ class AuditService
                 }
             });
         } catch (\Exception $e) {
+            $this->reportFailure($e);
             Log::error('APEX Audit: Failed to log model action', [
                 'error' => $e->getMessage(),
                 'model_type' => $data['model'] ? get_class($data['model']) : 'unknown',
@@ -69,7 +73,7 @@ class AuditService
      */
     public function logCustomAction(array $data): void
     {
-        if (!config('apex.audit.audit.enabled')) {
+        if (!config('apex.audit.audit.enabled') || AuditConnection::resolve() === false) {
             return;
         }
 
@@ -77,6 +81,7 @@ class AuditService
             $auditData = $this->prepareCustomAuditData($data);
             $this->createAuditRecord($auditData);
         } catch (\Exception $e) {
+            $this->reportFailure($e);
             Log::error('APEX Audit: Failed to log custom action', [
                 'error' => $e->getMessage(),
                 'action_type' => $data['action_type'] ?? 'unknown',
@@ -93,7 +98,14 @@ class AuditService
      */
     public function logUIAction(array $data): void
     {
-        if (!config('apex.audit.audit.enabled') || !config('apex.audit.audit.track_ui_actions')) {
+        if (!config('apex.audit.audit.enabled') || !config('apex.audit.audit.track_ui_actions')
+            || AuditConnection::resolve() === false) {
+            return;
+        }
+
+        // Named actions only, when the host lists them (null = any action, the 1.0 behaviour)
+        $allowed = config('apex.audit.audit.ui_actions');
+        if (is_array($allowed) && !in_array($data['action_type'] ?? null, $allowed, true)) {
             return;
         }
 
@@ -102,6 +114,7 @@ class AuditService
             $auditData = $this->prepareCustomAuditData($data);
             $this->createAuditRecord($auditData);
         } catch (\Exception $e) {
+            $this->reportFailure($e);
             Log::error('APEX Audit: Failed to log UI action', [
                 'error' => $e->getMessage(),
                 'action_type' => $data['action_type'] ?? 'unknown',
@@ -120,7 +133,7 @@ class AuditService
     {
         $model = $data['model'];
         $request = request();
-        $requestConfig = app('apex.audit.request.config', []);
+        $requestConfig = $this->requestConfig();
 
         $auditData = [
             'audit_uuid' => Str::uuid()->toString(),
@@ -178,7 +191,7 @@ class AuditService
     protected function prepareCustomAuditData(array $data): array
     {
         $request = request();
-        $requestConfig = app('apex.audit.request.config', []);
+        $requestConfig = $this->requestConfig();
 
         $auditData = [
             'audit_uuid' => Str::uuid()->toString(),
@@ -237,69 +250,7 @@ class AuditService
      */
     protected function getAuditConnection(): ?string
     {
-        // Check if multi-tenancy is enabled
-        if (!config('apex.audit.tenancy.enabled', false)) {
-            return config('apex.audit.audit.connection');
-        }
-
-        $detectionMethod = config('apex.audit.tenancy.detection_method', 'auto');
-        $fallbackBehavior = config('apex.audit.tenancy.fallback_behavior', 'central');
-
-        switch ($detectionMethod) {
-            case 'auto':
-                // Try to detect tenant using Stancl Tenancy
-                if (function_exists('tenant') && tenant()) {
-                    // We're in tenant context, use tenant connection
-                    return config('database.default');
-                }
-                break;
-
-            case 'connection':
-                // Use whatever the current default connection is
-                return config('database.default');
-
-            case 'manual':
-                // Use manually specified connection
-                return config('apex.audit.audit.connection');
-        }
-
-        // Handle fallback behavior
-        switch ($fallbackBehavior) {
-            case 'central':
-                return config('apex.audit.tenancy.central_connection', 'central');
-            case 'skip':
-                return null; // This will skip audit logging
-            case 'error':
-                throw new \Exception('APEX Audit: Tenant context not available and fallback is set to error');
-            default:
-                return config('apex.audit.audit.connection');
-        }
-    }
-
-    /**
-     * Create history record for user interface.
-     * 
-     * @param array $data Original action data
-     * @param int $auditId Associated audit record ID
-     * @return void
-     */
-    protected function createHistoryRecord1(array $data, int $auditId): void
-    {
-        $model = $data['model'];
-
-        $historyData = [
-            'audit_id' => $auditId,
-            'model_type' => get_class($model),
-            'model_id' => (string) $model->getKey(),
-            'action_type' => $data['action_type'],
-            'field_changes' => $this->generateFieldChanges($data),
-            'description' => $this->generateDescription($data),
-            'rollback_data' => $this->generateRollbackData($data),
-            'can_rollback' => $this->canRollback($data),
-            'user_id' => Auth::check() ? Auth::id() : null,
-        ];
-
-        ApexHistory::create($historyData);
+        return AuditConnection::forReading();
     }
 
     /**
@@ -564,161 +515,62 @@ class AuditService
         return ucwords(str_replace('_', ' ', $field));
     }
 
-    protected function generateRollbackDataEnhanced(array $data): ?array
-    {
-        $actionType = $data['action_type'];
-
-        // Handle model-based actions
-        if (isset($data['model']) && is_object($data['model'])) {
-            $model = $data['model'];
-
-            switch ($actionType) {
-                case 'update':
-                    return [
-                        'action' => 'restore_values',
-                        'values' => $data['old_values'] ?? [],
-                        'changed_fields' => array_keys($data['new_values'] ?? []),
-                    ];
-
-                case 'delete':
-                    return [
-                        'action' => 'restore_record',
-                        'values' => $data['old_values'] ?? [],
-                    ];
-            }
-        }
-
-        // Handle custom actions (logCustomAction)
-        if (isset($data['additional_data']) && in_array($actionType, ['create', 'update', 'delete'])) {
-            $additionalData = $data['additional_data'];
-
-            switch ($actionType) {
-                case 'create':
-                    return [
-                        'action' => 'delete_record',
-                        'values' => $additionalData,
-                    ];
-
-                case 'update':
-                    // For test data, create mock previous values
-                    $oldValues = [];
-                    foreach ($additionalData as $field => $newValue) {
-                        // Create reasonable old values for testing
-                        $oldValues[$field] = $this->generateMockOldValue($field, $newValue);
-                    }
-
-                    return [
-                        'action' => 'restore_values',
-                        'values' => $oldValues,
-                        'changed_fields' => array_keys($additionalData),
-                    ];
-
-                case 'delete':
-                    return [
-                        'action' => 'restore_record',
-                        'values' => $additionalData,
-                    ];
-            }
-        }
-
-        return null;
-    }
-
     /**
-     * Generate mock old values for testing - add this to AuditService
+     * Create the user-facing history entry for a model action, linked to its audit row.
+     *
+     * Rollback data is written only for the actions the model lists in `rollbackable_actions`
+     * (default: update, delete). A model with `rollbackable_actions => []` is never rollbackable.
+     * Written on the same connection as the audit row, inside the same transaction.
      */
-    protected function generateMockOldValue($field, $newValue)
-    {
-        // Create sensible old values for common fields
-        switch ($field) {
-            case 'make':
-                return $newValue === 'Honda' ? 'Toyota' : 'Honda';
-            case 'model':
-                return $newValue === 'Civic' ? 'Camry' : 'Civic';
-            case 'year':
-                return is_numeric($newValue) ? $newValue - 1 : 2023;
-            case 'price':
-                return is_numeric($newValue) ? $newValue - 1000 : 20000;
-            case 'color':
-                return $newValue === 'Blue' ? 'Red' : 'Blue';
-            default:
-                return 'Previous ' . $newValue;
-        }
-    }
-
-    /**
-     * Enhanced createHistoryRecord - replace the existing method
-     */
-    protected function createHistoryRecord(array $data): ?int
+    protected function createHistoryRecord(array $data, int $auditId): ?int
     {
         if (!$this->shouldCreateHistory($data)) {
             return null;
         }
 
-        // Generate rollback data using enhanced method
-        $rollbackData = $this->generateRollbackDataEnhanced($data);
-        $canRollback = !is_null($rollbackData) && config('apex.audit.history.allow_rollback', true);
-
-        // Ensure proper model type
-        $modelType = $data['model_type'] ?? null;
-        if (isset($data['model']) && is_object($data['model'])) {
-            $modelType = get_class($data['model']);
-        }
-
-        // Ensure proper model ID
-        $modelId = $data['model_id'] ?? null;
-        if (isset($data['model']) && is_object($data['model'])) {
-            $modelId = (string) $data['model']->getKey();
-        }
+        $model = $data['model'];
+        $rollbackData = $this->generateRollbackData($data);
+        $fieldChanges = $this->generateFieldChanges($data);
 
         $historyData = [
-            'audit_id' => $data['audit_id'] ?? null,
-            'model_type' => $modelType,
-            'model_id' => $modelId,
+            'audit_id' => $auditId > 0 ? $auditId : null, // 0 when the audit row is queued
+            'model_type' => get_class($model),
+            'model_id' => (string) $model->getKey(),
             'action_type' => $data['action_type'],
-            'field_changes' => $this->formatFieldChangesEnhanced($data),
+            'field_changes' => $fieldChanges ? json_encode($fieldChanges) : null,
             'description' => $this->generateDescription($data),
             'rollback_data' => $rollbackData ? json_encode($rollbackData) : null,
-            'can_rollback' => $canRollback,
-            'user_id' => $data['user_id'] ?? null,
+            'can_rollback' => $rollbackData !== null && $this->canRollback($data),
+            'user_id' => Auth::check() ? Auth::id() : null,
+            'user_name' => Auth::user()?->getAttribute('name'),
             'created_at' => now(),
             'updated_at' => now(),
         ];
 
-        $connection = config('apex.audit.audit.connection') ?: config('database.default');
-        return DB::connection($connection)->table('apex_history')->insertGetId($historyData);
+        $connection = $this->getAuditConnection();
+        $db = $connection ? DB::connection($connection) : DB::connection();
+
+        return $db->table('apex_history')->insertGetId($historyData);
     }
 
     /**
-     * Enhanced field changes formatting - add this to AuditService
+     * Per-request settings from the optional `apex.audit.config` middleware; none without it.
      */
-    protected function formatFieldChangesEnhanced(array $data): ?string
+    protected function requestConfig(): array
     {
-        $changes = [];
+        return app()->bound('apex.audit.request.config')
+            ? (array) app('apex.audit.request.config')
+            : [];
+    }
 
-        if (isset($data['old_values']) && isset($data['new_values'])) {
-            foreach ($data['new_values'] as $field => $newValue) {
-                $oldValue = $data['old_values'][$field] ?? null;
-                $changes[$field] = [
-                    'field_label' => ucfirst(str_replace('_', ' ', $field)),
-                    'from' => $oldValue,
-                    'to' => $newValue,
-                    'type' => gettype($newValue)
-                ];
-            }
-        } elseif (isset($data['additional_data']) && $data['action_type'] !== 'delete') {
-            foreach ($data['additional_data'] as $field => $value) {
-                if (!in_array($field, ['batch_operation', 'batch_count', 'test'])) {
-                    $changes[$field] = [
-                        'field_label' => ucfirst(str_replace('_', ' ', $field)),
-                        'from' => $data['action_type'] === 'create' ? null : $this->generateMockOldValue($field, $value),
-                        'to' => $value,
-                        'type' => gettype($value)
-                    ];
-                }
-            }
+    /**
+     * A failed audit write is logged; with `audit.throw_on_failure` it is also rethrown, so the
+     * host's transaction fails instead of saving a change that has no audit entry.
+     */
+    protected function reportFailure(\Throwable $e): void
+    {
+        if (config('apex.audit.audit.throw_on_failure', false)) {
+            throw $e;
         }
-
-        return !empty($changes) ? json_encode($changes) : null;
     }
 }

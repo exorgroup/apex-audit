@@ -141,8 +141,8 @@ class ApexAuditConfig
             $auditService = app(\Apex\Audit\Services\AuditService::class);
 
             $actionData = [
-                'action' => $config['ui_action_name'] ?? $request->route()?->getName() ?? $request->path(),
-                'element' => $config['source_element'] ?? null,
+                'action_type' => $config['ui_action_name'] ?? $request->route()?->getName() ?? $request->path(),
+                'source_element' => $config['source_element'] ?? null,
                 'additional_data' => array_merge(
                     [
                         'method' => $request->method(),
@@ -156,7 +156,9 @@ class ApexAuditConfig
 
             $auditService->logUIAction($actionData);
         } catch (\Exception $e) {
-            // Log error but don't break the request
+            if (config('apex.audit.audit.throw_on_failure', false)) {
+                throw $e;
+            }
             Log::error('Failed to log UI action in ApexAuditConfig middleware: ' . $e->getMessage());
         }
     }
