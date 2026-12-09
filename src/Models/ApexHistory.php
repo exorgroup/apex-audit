@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Gate;
 
 class ApexHistory extends Model
 {
@@ -91,44 +92,7 @@ class ApexHistory extends Model
      */
     protected function getAuditConnection(): ?string
     {
-        // Check if multi-tenancy is enabled
-        if (!config('apex.audit.tenancy.enabled', true)) {
-            return config('apex.audit.audit.connection') ?? config('database.default');
-        }
-
-        // If we're in a tenant context
-        if (function_exists('tenant') && tenant()) {
-            $tenant = tenant();
-
-            // First check if tenant has a specific database connection method
-            if (method_exists($tenant, 'getTenantConnectionName')) {
-                return $tenant->getTenantConnectionName();
-            }
-
-            // Check if tenant has database name property
-            if (property_exists($tenant, 'tenancy_db_name') || isset($tenant->tenancy_db_name)) {
-                // The connection should already be configured by tenancy package
-                // Default to 'tenant' connection which should be configured
-                return 'tenant';
-            }
-
-            // Fallback to current default connection (which should be tenant in tenant context)
-            return config('database.default');
-        }
-
-        // Not in tenant context - use configured connection or central
-        $fallbackBehavior = config('apex.audit.tenancy.fallback_behavior', 'central');
-
-        switch ($fallbackBehavior) {
-            case 'central':
-                return config('apex.audit.tenancy.central_connection', 'mysql');
-            case 'skip':
-                return null;
-            case 'error':
-                throw new \RuntimeException('APEX History: Not in tenant context and fallback is set to error');
-            default:
-                return config('apex.audit.audit.connection') ?? config('database.default');
-        }
+        return \Apex\Audit\Support\AuditConnection::forReading();
     }
 
     /**
@@ -159,15 +123,46 @@ class ApexHistory extends Model
      */
     public function user()
     {
-        return $this->belongsTo(User::class, 'user_id');
+        return $this->belongsTo(config('auth.providers.users.model', User::class), 'user_id');
     }
 
     /**
      * Get the user that rolled back this action.
      */
+    public function rolledBackBy()
+    {
+        return $this->rolledBackByUser();
+    }
+
+    /**
+     * Entries for one model instance.
+     */
+    public function scopeForModelInstance(Builder $query, Model $model): Builder
+    {
+        return $query->where('model_type', get_class($model))->where('model_id', (string) $model->getKey());
+    }
+
+    /**
+     * Entries from the last $days days.
+     */
+    public function scopeRecent(Builder $query, int $days = 7): Builder
+    {
+        return $query->where('created_at', '>=', now()->subDays($days));
+    }
+
+    /**
+     * Delete entries older than `history.retention_days` (none when it is not set). Returns the count.
+     */
+    public static function cleanup(): int
+    {
+        $days = config('apex.audit.history.retention_days');
+
+        return $days ? static::query()->where('created_at', '<', now()->subDays((int) $days))->delete() : 0;
+    }
+
     public function rolledBackByUser()
     {
-        return $this->belongsTo(User::class, 'rolled_back_by');
+        return $this->belongsTo(config('auth.providers.users.model', User::class), 'rolled_back_by');
     }
 
     /**
@@ -234,30 +229,22 @@ class ApexHistory extends Model
      */
     public function userCanRollback(): bool
     {
-        if (!$this->can_rollback || $this->isRolledBack()) {
+        return $this->canBeRolledBack() && $this->actionStillRollbackable();
+    }
+
+    /**
+     * Whether the audited model's rules today still allow rolling back this action
+     * (a model made immutable with `rollbackable_actions => []` refuses its older entries too).
+     */
+    public function actionStillRollbackable(): bool
+    {
+        $modelClass = $this->model_type;
+
+        if (!class_exists($modelClass) || !method_exists($modelClass, 'getRollbackableActions')) {
             return false;
         }
 
-        if (!Auth::check()) {
-            return false;
-        }
-
-        $rollbackConfig = config('apex.audit.history.rollback_permissions', []);
-
-        // Check gate permission
-        if (isset($rollbackConfig['gate'])) {
-            return Auth::user()->can($rollbackConfig['gate'], $this);
-        }
-
-        // Check role-based permission
-        if (isset($rollbackConfig['roles'])) {
-            if (method_exists(Auth::user(), 'hasAnyRole')) {
-                return Auth::user()->hasAnyRole($rollbackConfig['roles']);
-            }
-        }
-
-        // Default to config setting
-        return config('apex.audit.history.allow_rollback', true);
+        return in_array($this->action_type, (new $modelClass())->getRollbackableActions(), true);
     }
 
     /**
@@ -417,7 +404,34 @@ class ApexHistory extends Model
             return false;
         }
 
-        // No authentication system - always allow
+        return $this->userMayRollback();
+    }
+
+    /**
+     * Who may roll back (history.rollback_permissions). Fails closed:
+     * - `gate`: the gate must be defined and allow the current user for this entry;
+     * - `roles`: the current user must have one of them (needs a hasAnyRole() method);
+     * - neither set: anyone signed in.
+     * A guest can never roll back.
+     */
+    protected function userMayRollback(): bool
+    {
+        $user = Auth::user();
+
+        if ($user === null) {
+            return false;
+        }
+
+        $permissions = config('apex.audit.history.rollback_permissions', []);
+
+        if (!empty($permissions['gate'])) {
+            return Gate::has($permissions['gate']) && Gate::forUser($user)->allows($permissions['gate'], $this);
+        }
+
+        if (!empty($permissions['roles'])) {
+            return method_exists($user, 'hasAnyRole') && $user->hasAnyRole($permissions['roles']);
+        }
+
         return true;
     }
 

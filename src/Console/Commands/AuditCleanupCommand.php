@@ -150,7 +150,7 @@ class AuditCleanupCommand extends Command
         $this->info("Audit retention: {$retentionDays} days (cutoff: {$cutoffDate->format('Y-m-d H:i:s')})");
 
         // Count records to be deleted
-        $connection = config('apex.audit.audit.connection');
+        $connection = \Apex\Audit\Support\AuditConnection::forReading();
         $db = $connection ? DB::connection($connection) : DB::connection();
 
         $recordsToDelete = $db->table('apex_audit')
@@ -292,7 +292,7 @@ class AuditCleanupCommand extends Command
         // Audit stats
         if ($auditRetention) {
             $auditCutoff = now()->subDays($auditRetention);
-            $connection = config('apex.audit.audit.connection');
+            $connection = \Apex\Audit\Support\AuditConnection::forReading();
             $db = $connection ? DB::connection($connection) : DB::connection();
 
             $stats['audit'] = [

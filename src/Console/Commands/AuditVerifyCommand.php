@@ -88,7 +88,7 @@ class AuditVerifyCommand extends Command
      */
     protected function buildQuery()
     {
-        $connection = config('apex.audit.audit.connection');
+        $connection = \Apex\Audit\Support\AuditConnection::forReading();
         $db = $connection ? DB::connection($connection) : DB::connection();
         $query = $db->table('apex_audit');
 
@@ -124,7 +124,8 @@ class AuditVerifyCommand extends Command
             }
 
             // Use RAND() for MySQL or RANDOM() for other databases
-            $randomFunction = config('database.default') === 'mysql' ? 'RAND()' : 'RANDOM()';
+            $driver = $query->getConnection()->getDriverName();
+            $randomFunction = in_array($driver, ['mysql', 'mariadb'], true) ? 'RAND()' : 'RANDOM()';
             $query->whereRaw("$randomFunction < ?", [$samplePercent / 100]);
         }
 
@@ -254,7 +255,7 @@ class AuditVerifyCommand extends Command
      */
     public function getVerificationStats(): array
     {
-        $connection = config('apex.audit.audit.connection');
+        $connection = \Apex\Audit\Support\AuditConnection::forReading();
         $db = $connection ? DB::connection($connection) : DB::connection();
 
         $totalRecords = $db->table('apex_audit')->count();
@@ -289,7 +290,7 @@ class AuditVerifyCommand extends Command
      */
     public function verifyRecord(int $recordId): array
     {
-        $connection = config('apex.audit.audit.connection');
+        $connection = \Apex\Audit\Support\AuditConnection::forReading();
         $db = $connection ? DB::connection($connection) : DB::connection();
 
         $record = $db->table('apex_audit')->where('id', $recordId)->first();

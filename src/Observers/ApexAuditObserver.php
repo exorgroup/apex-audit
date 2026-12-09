@@ -374,7 +374,7 @@ class ApexAuditObserver
         }
 
         $this->auditService->logModelAction([
-            'event_type' => 'custom_model_event',
+            'event_type' => 'custom', // apex_audit.event_type has no custom_model_event
             'action_type' => $action,
             'model' => $model,
             'old_values' => null,

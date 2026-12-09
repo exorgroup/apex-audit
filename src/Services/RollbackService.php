@@ -10,6 +10,7 @@ Description: Service for handling rollback operations in APEX auditing system. P
 namespace Apex\Audit\Services;
 
 use Apex\Audit\Models\ApexHistory;
+use Apex\Audit\Support\AuditConnection;
 use Apex\Audit\Exceptions\RollbackException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
@@ -33,28 +34,20 @@ class RollbackService
      */
     public function rollback(int $historyId): array
     {
-        Log::info('=== rollback entry ===');
 
         try {
-            $history = ApexHistory::findOrFail($historyId);
+            $success = $this->inTransactions($historyId, function () use ($historyId) {
+                // Re-read under a lock: two simultaneous rollbacks of one entry cannot both apply
+                $history = ApexHistory::query()->lockForUpdate()->findOrFail($historyId);
 
-            // Validate rollback is possible
-            $this->validateRollback($history);
+                $this->validateRollback($history);
 
-            $success = DB::transaction(function () use ($history) {
-                // Perform the actual rollback
                 $success = $this->performRollback($history);
-                Log::info('=== rollback entry a ===');
-                if ($success) {
-                    // Mark as rolled back
-                    Log::info('=== rollback entry b ===');
-                    $this->markAsRolledBack($history);
 
-                    Log::info('=== rollback entry c===');
-                    // Log the rollback action
+                if ($success) {
+                    $this->markAsRolledBack($history);
                     $this->logRollbackAction($history);
                 }
-                Log::info('=== rollback exit ===');
 
                 return $success;
             });
@@ -147,9 +140,6 @@ class RollbackService
 
         // Handle common database errors
         if (str_contains($errorMessage, 'Duplicate entry')) {
-            if (str_contains($errorMessage, 'vin_unique')) {
-                return 'Cannot restore: A car with this VIN already exists';
-            }
             return 'Cannot restore: A record with this unique identifier already exists';
         }
 
@@ -237,6 +227,27 @@ class RollbackService
     }
 
     /**
+     * Run $callback in one transaction on the audited model's connection and, when different,
+     * one on the audit connection, so the model change, the history mark and the rollback's audit
+     * row are kept or undone together.
+     */
+    protected function inTransactions(int $historyId, callable $callback): mixed
+    {
+        $auditConnection = AuditConnection::forReading();
+        $modelClass = ApexHistory::query()->whereKey($historyId)->value('model_type');
+        $modelConnection = $modelClass && class_exists($modelClass) ? (new $modelClass())->getConnectionName() : null;
+
+        $audit = DB::connection($auditConnection);
+        $model = DB::connection($modelConnection);
+
+        if ($audit->getName() === $model->getName()) {
+            return $audit->transaction($callback);
+        }
+
+        return $model->transaction(fn () => $audit->transaction($callback));
+    }
+
+    /**
      * Validate that a rollback can be performed.
      * 
      * @param ApexHistory $history
@@ -244,64 +255,42 @@ class RollbackService
      */
     protected function validateRollback(ApexHistory $history): void
     {
-        Log::info('=== validateRollback entry ===');
-
-        Log::info('=== validateRollback 1 ===');
-        // Check if already rolled back
         if ($history->isRolledBack()) {
             throw new RollbackException('This action has already been rolled back.');
         }
 
-        Log::info('=== validateRollback 2 ===');
-        // Check if rollback is allowed for this record
         if (!$history->can_rollback) {
             throw new RollbackException('This action cannot be rolled back.');
         }
 
-        Log::info('=== validateRollback 3 ===');
-        // Check if rollback is globally enabled
         if (!config('apex.audit.history.allow_rollback', true)) {
             throw new RollbackException('Rollback functionality is disabled.');
         }
 
-        Log::info('=== validateRollback 4 ===');
-        // Check user permissions
-        try {
-            if (!$history->canBeRolledBack()) {
-                Log::info('=== validateRollback 4a ===');
-                throw new RollbackException('You do not have permission to rollback this action.');
-                Log::info('=== validateRollback 4b ===');
-            }
-        } catch (\Exception $e) {
-            Log::info('=== validateRollback 4 exception ===');
-            Log::info($e->getMessage());
-            Log::info('=== e ===');
-            Log::info($e);
+        // The model's rules today, not when the entry was written: a model made immutable
+        // (`rollbackable_actions => []`) refuses rollback of its older entries too.
+        if (!$history->actionStillRollbackable()) {
+            throw new RollbackException('This action cannot be rolled back.');
         }
 
-        Log::info('=== validateRollback 5 ===');
-        // Check if rollback data exists
+        // Fails closed: an error while checking permission refuses the rollback.
+        try {
+            $permitted = $history->canBeRolledBack();
+        } catch (\Throwable $e) {
+            throw new RollbackException('You do not have permission to rollback this action.', 0, $e);
+        }
+
+        if (!$permitted) {
+            throw new RollbackException('You do not have permission to rollback this action.');
+        }
+
         if (!$history->rollback_data) {
             throw new RollbackException('No rollback data available for this action.');
         }
 
-        try {
-            Log::info('=== validateRollback 6 ===');
-            // Check if model still exists (for updates)
-            Log::info('=== validateRollback 6 a ===');
-            if ($history->action_type === 'update') {
-                Log::info('=== validateRollback 6 b ===');
-                $model = $history->getAuditedModel();
-                Log::info('=== validateRollback 6 c===');
-                if (!$model) {
-                    throw new RollbackException('The original record no longer exists and cannot be updated.');
-                }
-            }
-        } catch (\Exception $e) {
-            Log::info('=== validateRollback 6 exception ===');
-            Log::info($e->getMessage());
+        if ($history->action_type === 'update' && !$history->getAuditedModel()) {
+            throw new RollbackException('The original record no longer exists and cannot be updated.');
         }
-        Log::info('=== validateRollback exit ===');
     }
 
     /**
@@ -313,20 +302,16 @@ class RollbackService
      */
     protected function performRollback(ApexHistory $history): bool
     {
-        Log::info('=== performRollback entry ===');
         $rollbackData = $history->rollback_data;
 
         switch ($rollbackData['action']) {
             case 'restore_values':
-                Log::info('=== performRollback 1 exit ===');
                 return $this->rollbackUpdate($history, $rollbackData);
 
             case 'restore_record':
-                Log::info('=== performRollback 2 exit ===');
                 return $this->rollbackDelete($history, $rollbackData);
 
             default:
-                Log::info('=== performRollback 3 exit ===');
                 throw new RollbackException("Unknown rollback action: {$rollbackData['action']}");
         }
     }
@@ -341,7 +326,6 @@ class RollbackService
      */
     protected function rollbackUpdate(ApexHistory $history, array $rollbackData): bool
     {
-        Log::info('=== rollbackUpdate entry ===');
         $model = $history->getAuditedModel();
 
         if (!$model) {
@@ -377,7 +361,6 @@ class RollbackService
         if (!$saved) {
             throw new RollbackException('Failed to save model during rollback.');
         }
-        Log::info('=== rollbackUpdate exit ===');
 
         return true;
     }
@@ -392,7 +375,6 @@ class RollbackService
      */
     protected function rollbackDelete(ApexHistory $history, array $rollbackData): bool
     {
-        Log::info('=== rollbackDelete entry ===');
         $modelClass = $history->model_type;
         $modelId = $history->model_id;
         $restoredValues = $rollbackData['values'];
@@ -408,7 +390,8 @@ class RollbackService
         }
 
         // Try soft delete restore first if the model supports it
-        if (method_exists($modelClass, 'withTrashed')) {
+        // withTrashed() is a query macro, not a method: look for the trait itself
+        if (in_array(\Illuminate\Database\Eloquent\SoftDeletes::class, class_uses_recursive($modelClass), true)) {
             $trashedModel = $modelClass::withTrashed()->find($modelId);
             if ($trashedModel && $trashedModel->trashed()) {
                 $restored = $trashedModel->restore();
@@ -442,7 +425,6 @@ class RollbackService
             if (!$saved) {
                 throw new RollbackException('Failed to save restored model.');
             }
-            Log::info('=== rollbackDelete exit ===');
 
             return true;
         } catch (\Exception $e) {
@@ -457,10 +439,7 @@ class RollbackService
      */
     protected function markAsRolledBack(ApexHistory $history): void
     {
-        Log::info('=== markAsRolledBack entry ===');
 
-        Log::info('$history');
-        Log::info($history);
 
         $history->update([
             'can_rollback' => false,
@@ -468,9 +447,6 @@ class RollbackService
             'rolled_back_by' => Auth::check() ? Auth::id() : null,
         ]);
 
-        Log::info('$history 2');
-        Log::info($history);
-        Log::info('=== markAsRolledBack exit ===');
     }
 
     /**
@@ -480,7 +456,6 @@ class RollbackService
      */
     protected function logRollbackAction(ApexHistory $history): void
     {
-        Log::info('=== logRollbackAction entry ===');
         $this->auditService->logCustomAction([
             'event_type' => 'rollback_action',
             'action_type' => 'rollback',
@@ -495,7 +470,6 @@ class RollbackService
             ],
             'source_element' => 'rollback-action',
         ]);
-        Log::info('=== logRollbackAction exit ===');
     }
 
     /**
@@ -506,14 +480,12 @@ class RollbackService
      */
     public function batchRollback(array $historyIds): array
     {
-        Log::info('=== batchRollback entry ===');
         $results = [];
 
         foreach ($historyIds as $historyId) {
             $result = $this->rollback($historyId);
             $results[$historyId] = $result;
         }
-        Log::info('=== batchRollback exit ===');
 
         return $results;
     }
@@ -527,7 +499,6 @@ class RollbackService
      */
     public function previewRollback(int $historyId): array
     {
-        Log::info('=== previewRollback entry ===');
         $history = ApexHistory::findOrFail($historyId);
 
         // Validate rollback is possible
@@ -564,7 +535,6 @@ class RollbackService
                 ];
                 break;
         }
-        Log::info('=== previewRollback exit ===');
 
         return $preview;
     }
@@ -577,21 +547,17 @@ class RollbackService
      */
     protected function getRollbackDescription(ApexHistory $history): string
     {
-        Log::info('=== getRollbackDescription entry ===');
         $modelName = class_basename($history->model_type);
 
         switch ($history->action_type) {
             case 'update':
-                Log::info('=== getRollbackDescription update exit ===');
                 $fieldCount = count($history->rollback_data['values'] ?? []);
                 return "Restore {$fieldCount} field(s) of {$modelName} #{$history->model_id} to previous values";
 
             case 'delete':
-                Log::info('=== getRollbackDescription delete exit ===');
                 return "Restore deleted {$modelName} #{$history->model_id}";
 
             default:
-                Log::info('=== getRollbackDescription default exit ===');
                 return "Rollback {$history->action_type} action on {$modelName} #{$history->model_id}";
         }
     }
@@ -604,7 +570,6 @@ class RollbackService
      */
     protected function getRestorationMethod(ApexHistory $history): string
     {
-        Log::info('=== getRestorationMethod entry ===');
         $modelClass = $history->model_type;
 
         if (!class_exists($modelClass)) {
@@ -612,13 +577,13 @@ class RollbackService
         }
 
         // Check if soft deleted record exists
-        if (method_exists($modelClass, 'withTrashed')) {
+        // withTrashed() is a query macro, not a method: look for the trait itself
+        if (in_array(\Illuminate\Database\Eloquent\SoftDeletes::class, class_uses_recursive($modelClass), true)) {
             $trashedModel = $modelClass::withTrashed()->find($history->model_id);
             if ($trashedModel && $trashedModel->trashed()) {
                 return 'soft_delete_restore';
             }
         }
-        Log::info('=== getRestorationMethod exit ===');
 
         return 'hard_restore';
     }
@@ -632,7 +597,6 @@ class RollbackService
      */
     public function getRollbackStatistics(?string $modelType = null, ?int $days = null): array
     {
-        Log::info('=== getRollbackStatistics entry ===');
         $query = ApexHistory::query();
 
         if ($modelType) {
@@ -647,7 +611,6 @@ class RollbackService
         $rollbackable = $query->where('can_rollback', true)->count();
         $rolledBack = $query->whereNotNull('rolled_back_at')->count();
 
-        Log::info('=== getRollbackStatistics exit ===');
         return [
             'total_actions' => $total,
             'rollbackable_actions' => $rollbackable,

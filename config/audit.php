@@ -42,6 +42,31 @@ return [
         'track_ui_actions' => env('APEX_AUDIT_UI_ACTIONS', true),
 
         /*
+        | UI Actions Allowed
+        |
+        | The UI actions that may be recorded, by action_type, e.g. ['fee_note_sent', 'export'].
+        | null records any UI action (the 1.0 behaviour); [] records none.
+        */
+        'ui_actions' => null,
+
+        /*
+        | Throw On Failure
+        |
+        | A failed audit write is always logged. When true it is also rethrown, so the change it
+        | describes fails with it (inside the host's transaction) instead of being saved unaudited.
+        */
+        'throw_on_failure' => env('APEX_AUDIT_THROW_ON_FAILURE', false),
+
+        /*
+        | Load Migrations
+        |
+        | When true the package's migrations run with `php artisan migrate`. A multi-tenant host
+        | sets false and publishes them into its tenant migrations instead, so the central
+        | database gets no audit tables.
+        */
+        'load_migrations' => env('APEX_AUDIT_LOAD_MIGRATIONS', true),
+
+        /*
         |--------------------------------------------------------------------------
         | Track Model Retrievals
         |--------------------------------------------------------------------------
@@ -112,7 +137,7 @@ return [
             // 'App\Models\User' => [
             //     'audit_events' => ['create', 'delete'],
             //     'audit_exclude' => ['last_login', 'login_count'],
-            //     'rollbackable_actions' => [],
+            //     'rollbackable_actions' => [], // immutable: nothing can be rolled back
             // ],
         ],
 
@@ -222,14 +247,16 @@ return [
         | Rollback Permissions
         |--------------------------------------------------------------------------
         |
-        | Define who can perform rollback operations.
-        | Can use Laravel's authorization system.
+        | Who may roll back, checked by ApexHistory::canBeRolledBack(). It fails closed:
+        | - `gate`: define this gate (Gate::define('apex.history.rollback', fn ($user, $history) => …));
+        |   while it is not defined, nobody can roll back;
+        | - `roles`: used only when no gate is set; the user model needs hasAnyRole();
+        | - neither: anyone signed in. A guest never can.
         |
         */
         'rollback_permissions' => [
             'gate' => 'apex.history.rollback',
             'roles' => ['admin', 'manager'],
-            'permissions' => ['rollback_changes'],
         ],
 
         /*
@@ -502,7 +529,7 @@ return [
         | Only used when tenancy is disabled or for central audit logging.
         |
         */
-        'central_connection' => env('DB_CONNECTION_MULTITENANCY', 'central'),
+        'central_connection' => env('DB_CONNECTION_MULTITENANCY', null), // null = the default connection
 
         /*
         |--------------------------------------------------------------------------

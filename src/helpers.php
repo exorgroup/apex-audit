@@ -100,7 +100,9 @@ if (!function_exists('apex_audit_log')) {
                 'event_type' => 'custom',
             ], $data));
         } catch (\Exception $e) {
-            // Log error but don't break the application
+            if (config('apex.audit.audit.throw_on_failure', false)) {
+                throw $e;
+            }
             Log::error('APEX Audit logging failed: ' . $e->getMessage());
         }
     }
@@ -124,12 +126,14 @@ if (!function_exists('apex_audit_ui_action')) {
         try {
             $auditService = app(\Apex\Audit\Services\AuditService::class);
             $auditService->logUIAction([
-                'action' => $action,
-                'element' => $element,
+                'action_type' => $action,
+                'source_element' => $element,
                 'additional_data' => $additionalData,
             ]);
         } catch (\Exception $e) {
-            // Log error but don't break the application
+            if (config('apex.audit.audit.throw_on_failure', false)) {
+                throw $e;
+            }
             Log::error('APEX UI action logging failed: ' . $e->getMessage());
         }
     }

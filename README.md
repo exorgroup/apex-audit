@@ -1,10 +1,8 @@
 # APEX Audit - Laravel Enterprise Audit Trail Package
 
-[![Latest Version on Packagist](https://img.shields.io/packagist/v/apex/audit.svg?style=flat-square)](https://packagist.org/packages/apex/audit)
-[![GitHub Tests Action Status](https://img.shields.io/github/workflow/status/apex/audit/run-tests?label=tests)](https://github.com/apex/audit/actions?query=workflow%3Arun-tests+branch%3Amain)
-[![Total Downloads](https://img.shields.io/packagist/dt/apex/audit.svg?style=flat-square)](https://packagist.org/packages/apex/audit)
-
 APEX Audit is an enterprise-grade audit trail package for Laravel applications that provides forensic-level integrity and comprehensive tracking of all system actions including CRUD operations, UI interactions, and custom events.
+
+> **For coding agents:** read [`apex-audit-ai.md`](apex-audit-ai.md) first. It lists the API as it is in the source, the traps, and the names that do not exist.
 
 ## Features
 
@@ -27,6 +25,14 @@ APEX Audit is an enterprise-grade audit trail package for Laravel applications t
 
 ### 1. Install the Package
 
+The package is not on Packagist. Add the repository to your `composer.json`, then require it:
+
+```json
+"repositories": [
+    { "type": "vcs", "url": "https://github.com/exorgroup/apex-audit" }
+]
+```
+
 ```bash
 composer require apex/audit
 ```
@@ -46,6 +52,8 @@ The package automatically detects your application architecture:
 php artisan vendor:publish --tag=apex-audit-migrations
 php artisan migrate
 ```
+
+Without publishing, the migrations also run with `php artisan migrate` while `APEX_AUDIT_LOAD_MIGRATIONS` is true (the default). A multi-tenant app sets it to `false`, so its central database gets no audit tables, and publishes them into its tenant migrations.
 
 **Multi-tenancy auto-detection:**
 - ✅ Detects existing `migrations/tenant/` folder
@@ -87,6 +95,8 @@ Add these to your `.env` file:
 APEX_AUDIT_ENABLED=true
 APEX_AUDIT_UI_ACTIONS=true
 APEX_AUDIT_TRACK_RETRIEVALS=false
+APEX_AUDIT_THROW_ON_FAILURE=false   # true: a failed audit write fails the change too
+APEX_AUDIT_LOAD_MIGRATIONS=true     # false in a multi-tenant app (publish to tenant migrations)
 
 # Digital Signature Settings
 APEX_AUDIT_SIGNATURE_ENABLED=true
@@ -150,16 +160,22 @@ Add the `ApexAuditable` trait to any Eloquent model you want to audit:
 use Illuminate\Database\Eloquent\Model;
 use Apex\Audit\Traits\ApexAuditable;
 
-class User extends Model
+class Invoice extends Model
 {
     use ApexAuditable;
 
-    // Optional: Customize audit behavior
-    protected $auditEvents = ['created', 'updated', 'deleted'];
-    protected $auditExclude = ['password', 'remember_token'];
-    protected $rollbackableActions = ['updated', 'deleted'];
+    protected $fillable = ['number', 'total'];   // audited fields default to $fillable
+
+    // Optional: all settings go in this one array
+    protected array $apexAuditConfig = [
+        'audit_events' => ['create', 'update', 'delete', 'restore'],
+        'audit_exclude' => ['internal_note'],
+        'rollbackable_actions' => ['update', 'delete'],   // [] = immutable, never rolled back
+    ];
 }
 ```
+
+The same keys can be set without editing the model in `config/apex/audit.php` under `audit.model_overrides.{ModelClass}`.
 
 ### Manual Audit Logging
 
@@ -194,10 +210,7 @@ class HistoryController extends Controller
     public function show($id, HistoryService $historyService)
     {
         $model = User::find($id);
-        $history = $historyService->getModelHistory($model, [
-            'per_page' => 20,
-            'include_rollback' => true
-        ]);
+        $history = $historyService->getModelHistory($model, 20);
         
         return view('history.show', compact('history'));
     }
@@ -213,15 +226,29 @@ class RollbackController extends Controller
 {
     public function rollback($historyId, RollbackService $rollbackService)
     {
-        try {
-            $result = $rollbackService->rollback($historyId);
-            return response()->json(['success' => true, 'message' => 'Rollback successful']);
-        } catch (\Apex\Audit\Exceptions\RollbackException $e) {
-            return response()->json(['success' => false, 'message' => $e->getMessage()]);
-        }
+        // Never throws: a refusal comes back as success = false with a user message
+        $result = $rollbackService->rollback($historyId);
+
+        return response()->json(['success' => $result['success'], 'message' => $result['user_message']]);
     }
 }
 ```
+
+Who may roll back is checked every time and fails closed. Define the configured gate (default `apex.history.rollback`); until it is defined, nobody can roll back:
+
+```php
+Gate::define('apex.history.rollback', fn ($user, \Apex\Audit\Models\ApexHistory $history) => $user->isAdmin());
+```
+
+A model with `'rollbackable_actions' => []` can never be rolled back, including entries written before it was made immutable.
+
+### UI Actions
+
+```php
+apex_audit_ui_action('export', 'export-button');
+```
+
+Limit them to named actions in `config/apex/audit.php`: `'ui_actions' => ['export', 'fee_note_sent']` (`null` = any, `[]` = none).
 
 ## Advanced Features
 
@@ -232,13 +259,13 @@ All audit records are automatically signed with a cryptographic signature to ens
 ```php
 use Apex\Audit\Services\AuditSignatureService;
 
-$signatureService = app(AuditSignatureService::class);
+// Verify one audit record
+$isValid = $auditRecord->verifySignature();   // Apex\Audit\Models\ApexAudit
+```
 
-// Verify audit record integrity
-$isValid = $signatureService->verifySignature($auditRecord);
-
-// Verify all signatures (scheduled task)
-php artisan apex:audit:verify
+```bash
+# Verify all signatures (schedule it nightly; exits with failure on tampering)
+php artisan apex:audit-verify --all
 ```
 
 ### Multi-Language Support
@@ -250,8 +277,8 @@ The package supports multiple languages with automatic detection:
 app()->setLocale('es'); // Spanish
 
 // Helper functions
-echo audit_trans('audit.actions.created'); // "creado" in Spanish
-echo audit_format_date($date, 'es'); // Spanish date format
+echo apex_trans('actions.created'); // "creado" in Spanish
+echo apex_format_date($date, 'es'); // Spanish date format
 ```
 
 ### Batch Operations
@@ -259,17 +286,9 @@ echo audit_format_date($date, 'es'); // Spanish date format
 For bulk operations, use batch tracking to maintain performance:
 
 ```php
-use Apex\Audit\Services\AuditService;
+use Apex\Audit\Observers\ApexAuditObserver;
 
-$auditService = app(AuditService::class);
-
-$auditService->logBatchOperation([
-    'action_type' => 'bulk_update',
-    'description' => 'Updated 1000 user records',
-    'record_count' => 1000,
-    'table' => 'users',
-    'filters' => ['active' => true]
-]);
+app(ApexAuditObserver::class)->logBatchOperation('bulk_update', $users, ['filters' => ['active' => true]]);
 ```
 
 ## Artisan Commands
@@ -298,42 +317,39 @@ Verify the integrity of audit records:
 
 ```bash
 # Verify all records
-php artisan apex:audit:verify
+php artisan apex:audit-verify --all
 
-# Verify specific date range
-php artisan apex:audit:verify --from=2025-01-01 --to=2025-01-31
+# Verify records since a date, or from the last N days
+php artisan apex:audit-verify --since=2025-01-01
+php artisan apex:audit-verify --days=7
 
-# Verify specific model
-php artisan apex:audit:verify --model=User
+# Verify a 10% random sample
+php artisan apex:audit-verify --sample=10
 ```
 
 ### Audit Cleanup
 
-Clean up old audit records based on retention policies:
+Clean up old history entries (`history.retention_days`). When `APEX_AUDIT_RETENTION` is set, old **audit records are deleted too**, with their history; pass `--history-only` to keep the audit trail:
 
 ```bash
-# Clean up based on config settings
-php artisan apex:audit:cleanup
+# Clean up based on config settings (history.retention_days)
+php artisan apex:audit-cleanup
 
-# Clean up records older than 90 days
-php artisan apex:audit:cleanup --days=90
+# Clean up history older than 90 days
+php artisan apex:audit-cleanup --days=90
 
 # Preview cleanup (dry run)
-php artisan apex:audit:cleanup --dry-run
+php artisan apex:audit-cleanup --dry-run
+
+# History only, never audit records
+php artisan apex:audit-cleanup --history-only
 ```
 
 ## Multi-Tenancy Support
 
 APEX Audit integrates seamlessly with Stancl Tenancy:
 
-```php
-// Automatic tenant detection
-// Audit records are automatically stored in tenant database
-
-// Manual tenant switching
-$auditService->setTenant($tenant);
-$auditService->logCustomAction($data);
-```
+While a tenant is initialised, audit and history rows are written to the tenant's database (the current default connection). Outside a tenant, `APEX_AUDIT_TENANCY_FALLBACK` decides: `central` (the `DB_CONNECTION_MULTITENANCY` connection, else the default), `skip` (nothing is written) or `error`. Without stancl/tenancy installed, the package runs single-tenant on the default connection.
 
 ## Security Considerations
 
