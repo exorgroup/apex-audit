@@ -2,7 +2,7 @@
 
 All notable changes to `apex/audit` will be documented in this file.
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-09
 
 ### Removed
 - The demo `cars` migration, `ApexAuditTestController` and the mock "previous value" generator used
